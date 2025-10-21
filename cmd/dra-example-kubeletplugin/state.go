@@ -18,13 +18,16 @@ package main
 
 import (
 	"fmt"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 
 	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	drapbv1 "k8s.io/kubelet/pkg/apis/dra/v1beta1"
 	"k8s.io/kubernetes/pkg/kubelet/checkpointmanager"
+	"k8s.io/utils/ptr"
 
 	configapi "sigs.k8s.io/dra-example-driver/api/example.com/resource/gpu/v1alpha1"
 	"sigs.k8s.io/dra-example-driver/pkg/consts"
@@ -174,6 +177,7 @@ func (s *DeviceState) Unprepare(claimUID string) error {
 }
 
 func (s *DeviceState) prepareDevices(claim *resourceapi.ResourceClaim) (PreparedDevices, error) {
+	fmt.Printf("----------- Preparing devices for claim %s", claim.GetName())
 	if claim.Status.Allocation == nil {
 		return nil, fmt.Errorf("claim not yet allocated")
 	}
@@ -269,6 +273,10 @@ func (s *DeviceState) prepareDevices(claim *resourceapi.ResourceClaim) (Prepared
 }
 
 func (s *DeviceState) unprepareDevices(claimUID string, devices PreparedDevices) error {
+	fmt.Printf("Unpreparing devices for claim %s", claimUID)
+	for range devices {
+		//do nothing
+	}
 	return nil
 }
 
@@ -281,35 +289,84 @@ func (s *DeviceState) unprepareDevices(claimUID string, devices PreparedDevices)
 func (s *DeviceState) applyConfig(config *configapi.GpuConfig, results []*resourceapi.DeviceRequestAllocationResult) (PerDeviceCDIContainerEdits, error) {
 	perDeviceEdits := make(PerDeviceCDIContainerEdits)
 
-	for _, result := range results {
+	// for _, result := range results {
+	// 	envs := []string{
+	// 		fmt.Sprintf("GPU_DEVICE_%s=%s", result.Device[4:], result.Device),
+	// 	}
+
+	// 	if config.Sharing != nil {
+	// 		envs = append(envs, fmt.Sprintf("GPU_DEVICE_%s_SHARING_STRATEGY=%s", result.Device[4:], config.Sharing.Strategy))
+	// 	}
+
+	// 	switch {
+	// 	case config.Sharing.IsTimeSlicing():
+	// 		tsconfig, err := config.Sharing.GetTimeSlicingConfig()
+	// 		if err != nil {
+	// 			return nil, fmt.Errorf("unable to get time slicing config for device %v: %w", result.Device, err)
+	// 		}
+	// 		envs = append(envs, fmt.Sprintf("GPU_DEVICE_%s_TIMESLICE_INTERVAL=%v", result.Device[4:], tsconfig.Interval))
+	// 	case config.Sharing.IsSpacePartitioning():
+	// 		spconfig, err := config.Sharing.GetSpacePartitioningConfig()
+	// 		if err != nil {
+	// 			return nil, fmt.Errorf("unable to get space partitioning config for device %v: %w", result.Device, err)
+	// 		}
+	// 		envs = append(envs, fmt.Sprintf("GPU_DEVICE_%s_PARTITION_COUNT=%v", result.Device[4:], spconfig.PartitionCount))
+	// 	}
+
+	// 	edits := &cdispec.ContainerEdits{
+	// 		Env: envs,
+	// 	}
+
+	// 	perDeviceEdits[result.Device] = &cdiapi.ContainerEdits{ContainerEdits: edits}
+	// }
+	///////////////////////////
+
+	// get per device iommu group for the passthrogh and PCI bus address for environment variables
+	kubevirtPCIenvKey := "KUBEVIRT_PCI_ADDRESS" //TODO : Replace with the real one
+	pciAddresses := []string{}
+	for i, result := range results {
+		fmt.Printf("----------- processing result.Device: %s", result.Device)
 		envs := []string{
 			fmt.Sprintf("GPU_DEVICE_%s=%s", result.Device[4:], result.Device),
 		}
-
-		if config.Sharing != nil {
-			envs = append(envs, fmt.Sprintf("GPU_DEVICE_%s_SHARING_STRATEGY=%s", result.Device[4:], config.Sharing.Strategy))
-		}
-
-		switch {
-		case config.Sharing.IsTimeSlicing():
-			tsconfig, err := config.Sharing.GetTimeSlicingConfig()
-			if err != nil {
-				return nil, fmt.Errorf("unable to get time slicing config for device %v: %w", result.Device, err)
-			}
-			envs = append(envs, fmt.Sprintf("GPU_DEVICE_%s_TIMESLICE_INTERVAL=%v", result.Device[4:], tsconfig.Interval))
-		case config.Sharing.IsSpacePartitioning():
-			spconfig, err := config.Sharing.GetSpacePartitioningConfig()
-			if err != nil {
-				return nil, fmt.Errorf("unable to get space partitioning config for device %v: %w", result.Device, err)
-			}
-			envs = append(envs, fmt.Sprintf("GPU_DEVICE_%s_PARTITION_COUNT=%v", result.Device[4:], spconfig.PartitionCount))
-		}
-
 		edits := &cdispec.ContainerEdits{
 			Env: envs,
 		}
+		device, exists := s.allocatable[result.Device]
+		if !exists {
+			return nil, fmt.Errorf("device %s not found in allocatable devices", result.Device)
+		}
 
-		perDeviceEdits[result.Device] = &cdiapi.ContainerEdits{ContainerEdits: edits}
+		// If the device is using vfio-pci, we need to add the CDI container edits
+		// to the per-device edits map.
+		if device.Attributes["driver"].StringValue == ptr.To("vfio-pci") {
+			fmt.Printf("----------- device %s is using vfio-pci driver, adding vfioDevicePath to CDI", result.Device)
+			// If the device is using vfio-pci, add the vfioDevicePath to CDI
+			iommuGroup := device.Attributes["IOMMU"].StringValue
+			if iommuGroup == nil {
+				return nil, fmt.Errorf("device %s does not have an IOMMU group", device.Name)
+				// TODO: Handle this case properly
+			}
+			vfioDevicePath := filepath.Join("/dev/vfio", *iommuGroup)
+			edits.DeviceNodes = []*cdispec.DeviceNode{
+				{
+					Path:        vfioDevicePath,
+					Permissions: "mrw",
+				},
+			}
+			pciAddress := device.Attributes["pciAddress"].StringValue
+			if pciAddress != nil {
+				pciAddresses = append(pciAddresses, *pciAddress)
+			}
+			//if last index in results, add environment variable for PCI bus addresses
+			// TODO: Check if it's nessary with the new Kubevirt to add the PCI bus addresses to the environment variables
+			if i == len(results)-1 {
+				edits.Env = append(edits.Env, fmt.Sprintf("%s=%s", kubevirtPCIenvKey, strings.Join(pciAddresses, ",")))
+			}
+
+		}
+		perDeviceEdits[device.Name] = &cdiapi.ContainerEdits{ContainerEdits: edits}
+
 	}
 
 	return perDeviceEdits, nil
